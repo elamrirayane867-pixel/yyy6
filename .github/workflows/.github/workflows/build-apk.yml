@@ -1,0 +1,212 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Create Android project
+        run: |
+          mkdir -p app/src/main/assets app/src/main/java/com/darijagpt/offline
+          cp index.html app/src/main/assets/
+          cat > settings.gradle <<'X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          X
+          cat > build.gradle <<'X'
+          plugins {
+            id 'com.android.application' version '8.13.2' apply false
+            id 'org.jetbrains.kotlin.android' version '2.3.21' apply false
+          }
+          X
+          echo 'android.useAndroidX=true' > gradle.properties
+          echo 'org.gradle.jvmargs=-Xmx4g' >> gradle.properties
+          cat > app/build.gradle <<'X'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+            namespace 'com.darijagpt.offline'
+            compileSdk 35
+            defaultConfig {
+              applicationId 'com.darijagpt.offline'
+              minSdk 26
+              targetSdk 35
+              versionCode 2
+              versionName '2.0'
+              ndk { abiFilters 'arm64-v8a' }
+            }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          kotlin { jvmToolchain(17) }
+          dependencies { implementation 'com.google.ai.edge.litertlm:litertlm-android:0.17.1' }
+          X
+          cat > app/src/main/AndroidManifest.xml <<'X'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="DarijaGPT" android:largeHeap="true"
+                android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <uses-native-library android:name="libvndksupport.so" android:required="false"/>
+              <uses-native-library android:name="libOpenCL.so" android:required="false"/>
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|keyboardHidden"
+                  android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          X
+          cat > app/src/main/java/com/darijagpt/offline/MainActivity.kt <<'X'
+          package com.darijagpt.offline
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.webkit.*
+          import android.widget.*
+          import com.google.ai.edge.litertlm.*
+          import org.json.JSONObject
+          import java.io.File
+          import java.util.concurrent.Executors
+
+          class MainActivity : Activity() {
+            private val worker = Executors.newSingleThreadExecutor()
+            private var engine: Engine? = null
+            private var chat: Conversation? = null
+            private var chatId = ""
+            private var web: WebView? = null
+            private var files: ValueCallback<Array<Uri>>? = null
+            private val model by lazy { File(filesDir, "model.litertlm") }
+
+            override fun onCreate(b: Bundle?) {
+              super.onCreate(b)
+              if (model.exists()) load() else picker("اختار نموذج الذكاء الاصطناعي (.litertlm)")
+            }
+
+            private fun picker(msg: String) {
+              val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(48, 48, 48, 48)
+              }
+              box.addView(TextView(this).apply { text = msg; textSize = 18f; gravity = Gravity.CENTER })
+              box.addView(Button(this).apply {
+                text = "اختار النموذج"
+                setOnClickListener {
+                  startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 1)
+                }
+              })
+              setContentView(box)
+            }
+
+            private fun wait(msg: String) = setContentView(TextView(this).apply {
+              text = msg; textSize = 18f; gravity = Gravity.CENTER
+            })
+
+            override fun onActivityResult(code: Int, result: Int, data: Intent?) {
+              if (code == 2) {
+                files?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data))
+                files = null
+                return
+              }
+              val uri = data?.data ?: return
+              wait("كننسخ النموذج... تسنى شوية وما تسدش التطبيق")
+              worker.execute {
+                try {
+                  val tmp = File(filesDir, "model.tmp")
+                  contentResolver.openInputStream(uri)!!.use { i -> tmp.outputStream().use { i.copyTo(it, 1 shl 20) } }
+                  check(tmp.renameTo(model))
+                  runOnUiThread { load() }
+                } catch (e: Exception) {
+                  runOnUiThread { picker("ما قدرتش ننسخ الملف: ${e.message}") }
+                }
+              }
+            }
+
+            private fun start(backend: Backend): Engine {
+              val e = Engine(EngineConfig(modelPath = model.path, backend = backend, cacheDir = cacheDir.path))
+              try { e.initialize() } catch (x: Exception) { e.close(); throw x }
+              return e
+            }
+
+            private fun load() {
+              wait("كنشغل النموذج...")
+              worker.execute {
+                try {
+                  engine = try { start(Backend.GPU()) } catch (x: Exception) { start(Backend.CPU()) }
+                  runOnUiThread { openApp() }
+                } catch (e: Exception) {
+                  model.delete()
+                  runOnUiThread { picker("هاد النموذج ما خدمش: ${e.message}") }
+                }
+              }
+            }
+
+            private fun openApp() {
+              val w = WebView(this)
+              web = w
+              w.settings.javaScriptEnabled = true
+              w.settings.domStorageEnabled = true
+              w.webViewClient = WebViewClient()
+              w.webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(v: WebView, cb: ValueCallback<Array<Uri>>, p: FileChooserParams): Boolean {
+                  files?.onReceiveValue(null)
+                  files = cb
+                  startActivityForResult(p.createIntent(), 2)
+                  return true
+                }
+              }
+              w.addJavascriptInterface(Bridge(), "NativeAI")
+              w.loadUrl("file:///android_asset/index.html")
+              setContentView(w)
+            }
+
+            inner class Bridge {
+              @JavascriptInterface
+              fun ask(id: String, conversation: String, text: String) {
+                worker.execute {
+                  val out = try {
+                    if (chat == null || chatId != conversation) {
+                      chat?.close(); chat = null
+                      chat = engine!!.createConversation()
+                      chatId = conversation
+                    }
+                    chat!!.sendMessage(text).toString()
+                  } catch (e: Exception) { "وقع مشكل فالنموذج: ${e.message}" }
+                  runOnUiThread {
+                    web?.evaluateJavascript("window.__ai(${JSONObject.quote(id)},${JSONObject.quote(out)})", null)
+                  }
+                }
+              }
+
+              @JavascriptInterface
+              fun changeModel() {
+                worker.execute {
+                  chat?.close(); chat = null
+                  engine?.close(); engine = null
+                  model.delete()
+                  runOnUiThread { web = null; picker("اختار نموذج جديد (.litertlm)") }
+                }
+              }
+            }
+          }
+          X
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DarijaGPT-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
